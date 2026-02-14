@@ -1,9 +1,10 @@
-from fastapi import FastAPI, Request, Depends, HTTPException, status
+from fastapi import FastAPI, Request, Depends, HTTPException
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 import sqlite3
 import logging
+import os
 from passlib.context import CryptContext
 from jose import JWTError, jwt
 from datetime import datetime, timedelta
@@ -12,32 +13,25 @@ from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 
-# CONFIG
-
 DB = "tp.db"
-SECRET_KEY = "CHANGE_ME_SUPER_SECRET"
+SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-key")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 15
 
 app = FastAPI()
 
-# Rate limiting
 limiter = Limiter(key_func=get_remote_address)
 app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, lambda r, e: JSONResponse(
-    status_code=429, content={"error": "Too many requests"}))
+app.add_exception_handler(
+    RateLimitExceeded,
+    lambda r, e: JSONResponse(status_code=429, content={"error": "Too many requests"})
+)
 app.add_middleware(SlowAPIMiddleware)
 
-# Logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
-# Password hashing
 pwd_context = CryptContext(schemes=["argon2"], deprecated="auto")
-
-# Auth
 security = HTTPBearer()
-
-# MODELS
 
 class LoginRequest(BaseModel):
     username: str = Field(min_length=3, max_length=50)
@@ -46,8 +40,6 @@ class LoginRequest(BaseModel):
 class NoteCreate(BaseModel):
     title: str = Field(min_length=1, max_length=100)
     body: str = Field(min_length=1, max_length=500)
-
-# DB INIT
 
 @app.on_event("startup")
 def init():
@@ -87,12 +79,11 @@ def init():
     con.commit()
     con.close()
 
-# HELPERS
-
 def create_access_token(data: dict):
     to_encode = data.copy()
-    expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-    to_encode.update({"exp": expire})
+    now = datetime.utcnow()
+    expire = now + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    to_encode.update({"exp": expire, "iat": now})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 
 def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
@@ -100,9 +91,7 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(securit
         payload = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=[ALGORITHM])
         return payload
     except JWTError:
-        raise HTTPException(status_code=403, detail="Invalid token")
-
-# ROUTES
+        raise HTTPException(status_code=401, detail="Invalid token")
 
 @app.get("/health")
 def health():
@@ -112,23 +101,25 @@ def health():
 @limiter.limit("5/minute")
 def login(request: Request, data: LoginRequest):
     con = sqlite3.connect(DB)
+    con.row_factory = sqlite3.Row
     cur = con.cursor()
     cur.execute("SELECT id, password, role FROM users WHERE username = ?", (data.username,))
     user = cur.fetchone()
     con.close()
 
-    if not user or not pwd_context.verify(data.password, user[1]):
+    if not user or not pwd_context.verify(data.password, user["password"]):
         logging.warning(f"Login failed for user: {data.username}")
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
     logging.info(f"Login success for user: {data.username}")
 
-    token = create_access_token({"sub": str(user[0]), "role": user[2]})
+    token = create_access_token({"sub": str(user["id"]), "role": user["role"]})
     return {"access_token": token}
 
 @app.get("/notes/{note_id}")
 def get_note(note_id: int, user=Depends(get_current_user)):
     con = sqlite3.connect(DB)
+    con.row_factory = sqlite3.Row
     cur = con.cursor()
     cur.execute("SELECT id, owner_id, title, body FROM notes WHERE id = ?", (note_id,))
     row = cur.fetchone()
@@ -137,15 +128,16 @@ def get_note(note_id: int, user=Depends(get_current_user)):
     if not row:
         raise HTTPException(status_code=404, detail="Not found")
 
-    if user["role"] != "admin" and int(user["sub"]) != row[1]:
+    if user["role"] != "admin" and int(user["sub"]) != row["owner_id"]:
         logging.warning(f"Unauthorized access attempt to note {note_id}")
         raise HTTPException(status_code=403, detail="Forbidden")
 
-    return {"id": row[0], "title": row[2], "body": row[3]}
+    return {"id": row["id"], "title": row["title"], "body": row["body"]}
 
 @app.get("/search")
 def search(title: str = "", user=Depends(get_current_user)):
     con = sqlite3.connect(DB)
+    con.row_factory = sqlite3.Row
     cur = con.cursor()
 
     if user["role"] == "admin":
@@ -162,7 +154,7 @@ def search(title: str = "", user=Depends(get_current_user)):
     rows = cur.fetchall()
     con.close()
 
-    return [{"id": r[0], "owner_id": r[1], "title": r[2], "body": r[3]} for r in rows]
+    return [{"id": r["id"], "owner_id": r["owner_id"], "title": r["title"], "body": r["body"]} for r in rows]
 
 @app.post("/notes")
 def create_note(note: NoteCreate, user=Depends(get_current_user)):
